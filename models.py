@@ -48,6 +48,12 @@ class Stone(Base):
         nullable=False,
         default=StoneStatus.raw,
     )
+    carver: Mapped[Optional[str]] = mapped_column(
+        String(128), nullable=True, comment="雕刻师姓名"
+    )
+    last_quality_check_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True, comment="上一次质检时间"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

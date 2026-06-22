@@ -13,18 +13,25 @@ DO $$ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
 CREATE TABLE IF NOT EXISTS stones (
-    id             SERIAL PRIMARY KEY,
-    code           VARCHAR(64) NOT NULL UNIQUE,
-    material_type  material_type NOT NULL,
-    weight         NUMERIC(10,3) NOT NULL,
-    oil_score      INTEGER NOT NULL CHECK (oil_score BETWEEN 1 AND 10),
-    fineness_desc  TEXT NOT NULL DEFAULT '',
-    status         stone_status NOT NULL DEFAULT '原石',
-    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    id                    SERIAL PRIMARY KEY,
+    code                  VARCHAR(64) NOT NULL UNIQUE,
+    material_type         material_type NOT NULL,
+    weight                NUMERIC(10,3) NOT NULL,
+    oil_score             INTEGER NOT NULL CHECK (oil_score BETWEEN 1 AND 10),
+    fineness_desc         TEXT NOT NULL DEFAULT '',
+    status                stone_status NOT NULL DEFAULT '原石',
+    carver                VARCHAR(128),
+    last_quality_check_at TIMESTAMPTZ,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_stones_status ON stones(status);
 CREATE INDEX IF NOT EXISTS idx_stones_material_type ON stones(material_type);
+CREATE INDEX IF NOT EXISTS idx_stones_code ON stones(code);
+
+-- 已存在的老库如果缺字段,执行下面两行即可安全补齐:
+-- ALTER TABLE stones ADD COLUMN IF NOT EXISTS carver VARCHAR(128);
+-- ALTER TABLE stones ADD COLUMN IF NOT EXISTS last_quality_check_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS stone_history (
     id          SERIAL PRIMARY KEY,

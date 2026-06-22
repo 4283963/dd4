@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import uuid
@@ -7,6 +8,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional
 
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, FastAPI, HTTPException, Query
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -24,7 +26,15 @@ from schemas import (
     StoneOut,
     TraceabilityOut,
     TraceabilityPayload,
+    TraceabilityVerifyRequest,
+    TraceabilityVerifyResponse,
 )
+
+
+def _fernet() -> Fernet:
+    digest = hashlib.sha256(settings.TRACE_SALT.encode("utf-8")).digest()
+    key = base64.urlsafe_b64encode(digest)
+    return Fernet(key)
 
 app = FastAPI(
     title="玉石库存与溯源 API",
@@ -50,7 +60,10 @@ def _get_stone_or_404(db: Session, stone_id: int) -> Stone:
     return stone
 
 
-def _stone_payload(stone: Stone) -> dict:
+def _stone_payload(stone: Stone, generated_at: datetime) -> dict:
+    def _iso(value):
+        return value.isoformat() if isinstance(value, datetime) else value
+
     return {
         "code": stone.code,
         "material_type": stone.material_type.value,
@@ -58,6 +71,9 @@ def _stone_payload(stone: Stone) -> dict:
         "oil_score": stone.oil_score,
         "fineness_desc": stone.fineness_desc,
         "status": stone.status.value,
+        "carver": stone.carver,
+        "last_quality_check_at": _iso(stone.last_quality_check_at),
+        "generated_at": generated_at.isoformat(),
     }
 
 
@@ -78,6 +94,8 @@ def create_stone(payload: StoneCreate, db: Session = Depends(get_db)) -> Stone:
         oil_score=payload.oil_score,
         fineness_desc=payload.fineness_desc,
         status=payload.status,
+        carver=payload.carver,
+        last_quality_check_at=payload.last_quality_check_at,
     )
     db.add(stone)
     try:
@@ -112,9 +130,9 @@ def get_stone(stone_id: int, db: Session = Depends(get_db)) -> Stone:
 def generate_traceability(stone_id: int, db: Session = Depends(get_db)) -> TraceabilityOut:
     stone = _get_stone_or_404(db, stone_id)
 
-    payload = _stone_payload(stone)
-    key = _build_anti_counterfeit_key(payload, settings.TRACE_SALT)
     generated_at = datetime.now(timezone.utc)
+    payload = _stone_payload(stone, generated_at)
+    key = _build_anti_counterfeit_key(payload, settings.TRACE_SALT)
     traceability_id = f"TRACE-{stone.code}-{uuid.uuid4().hex[:8].upper()}"
 
     trace_doc = {
@@ -123,10 +141,11 @@ def generate_traceability(stone_id: int, db: Session = Depends(get_db)) -> Trace
         "code": stone.code,
         "payload": payload,
         "generated_at": generated_at.isoformat(),
-        "algorithm": "SHA256(salted)",
+        "algorithm": "SHA256(salted)+Fernet(AES-128-CBC+HMAC)",
         "anti_counterfeit_key": key,
     }
     raw_json = json.dumps(trace_doc, ensure_ascii=False, sort_keys=True)
+    encrypted_token = _fernet().encrypt(raw_json.encode("utf-8")).decode("ascii")
 
     return TraceabilityOut(
         traceability_id=traceability_id,
@@ -139,11 +158,83 @@ def generate_traceability(stone_id: int, db: Session = Depends(get_db)) -> Trace
             oil_score=stone.oil_score,
             fineness_desc=stone.fineness_desc,
             status=stone.status,
+            carver=stone.carver,
+            last_quality_check_at=stone.last_quality_check_at,
+            generated_at=generated_at,
         ),
         generated_at=generated_at,
-        algorithm="SHA256(salted)",
+        algorithm="SHA256(salted)+Fernet(AES-128-CBC+HMAC)",
         anti_counterfeit_key=key,
+        encrypted_token=encrypted_token,
         raw_json=raw_json,
+    )
+
+
+@app.post("/traceability/verify", response_model=TraceabilityVerifyResponse)
+def verify_traceability(
+    body: TraceabilityVerifyRequest, db: Session = Depends(get_db)
+) -> TraceabilityVerifyResponse:
+    token = body.encrypted_token.strip()
+    if not token:
+        return TraceabilityVerifyResponse(valid=False, message="密文为空")
+
+    try:
+        raw = _fernet().decrypt(token.encode("ascii"), ttl=None)
+    except InvalidToken:
+        return TraceabilityVerifyResponse(
+            valid=False, message="密文无效或被篡改(Fernet 签名校验失败)"
+        )
+    except Exception as exc:
+        return TraceabilityVerifyResponse(valid=False, message=f"解密失败: {exc}")
+
+    try:
+        trace_doc = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return TraceabilityVerifyResponse(valid=False, message="解密后的内容不是合法 JSON")
+
+    required = {"traceability_id", "stone_id", "code", "payload", "generated_at",
+                "anti_counterfeit_key"}
+    if not required.issubset(trace_doc.keys()):
+        return TraceabilityVerifyResponse(valid=False, message="JSON 缺少必要字段")
+
+    payload = trace_doc.get("payload") or {}
+    expected_key = _build_anti_counterfeit_key(payload, settings.TRACE_SALT)
+    if expected_key != trace_doc.get("anti_counterfeit_key"):
+        return TraceabilityVerifyResponse(
+            valid=False, message="哈希校验失败,内容已被篡改"
+        )
+
+    code = trace_doc.get("code")
+    carver = (payload or {}).get("carver")
+    try:
+        generated_at = datetime.fromisoformat(trace_doc["generated_at"])
+    except Exception:
+        generated_at = None
+    lqca_raw = (payload or {}).get("last_quality_check_at")
+    try:
+        last_qc = datetime.fromisoformat(lqca_raw) if lqca_raw else None
+    except Exception:
+        last_qc = None
+
+    db_stone = db.scalars(select(Stone).where(Stone.code == code).limit(1)).first()
+    db_match = False
+    if db_stone is not None:
+        db_match = (
+            db_stone.id == int(trace_doc["stone_id"])
+            and db_stone.code == code
+            and (db_stone.carver or None) == (carver or None)
+        )
+
+    return TraceabilityVerifyResponse(
+        valid=True,
+        traceability_id=trace_doc["traceability_id"],
+        stone_id=int(trace_doc["stone_id"]),
+        code=code,
+        carver=carver,
+        last_quality_check_at=last_qc,
+        generated_at=generated_at,
+        db_match=db_match,
+        message="校验通过" if db_match else "密文合法但数据库中玉石信息不匹配",
     )
 
 

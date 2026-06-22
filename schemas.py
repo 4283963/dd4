@@ -16,6 +16,8 @@ class StoneCreate(BaseModel):
     oil_score: int = Field(..., ge=1, le=10, description="油润度得分(1-10)")
     fineness_desc: str = Field(default="", max_length=500, description="结构细度描述")
     status: StoneStatus = Field(default=StoneStatus.raw, description="当前状态")
+    carver: Optional[str] = Field(default=None, max_length=128, description="雕刻师姓名")
+    last_quality_check_at: Optional[datetime] = Field(default=None, description="上一次质检时间")
 
     @field_validator("code")
     @classmethod
@@ -33,6 +35,8 @@ class StoneOut(BaseModel):
     oil_score: int
     fineness_desc: str
     status: StoneStatus
+    carver: Optional[str]
+    last_quality_check_at: Optional[datetime]
     created_at: datetime
     updated_at: datetime
 
@@ -44,6 +48,9 @@ class TraceabilityPayload(BaseModel):
     oil_score: int
     fineness_desc: str
     status: StoneStatus
+    carver: Optional[str]
+    last_quality_check_at: Optional[datetime]
+    generated_at: datetime
 
 
 class TraceabilityOut(BaseModel):
@@ -54,7 +61,24 @@ class TraceabilityOut(BaseModel):
     generated_at: datetime
     algorithm: str
     anti_counterfeit_key: str
+    encrypted_token: str
     raw_json: str
+
+
+class TraceabilityVerifyRequest(BaseModel):
+    encrypted_token: str = Field(..., description="溯源加密字符串(密文)")
+
+
+class TraceabilityVerifyResponse(BaseModel):
+    valid: bool
+    traceability_id: Optional[str] = None
+    stone_id: Optional[int] = None
+    code: Optional[str] = None
+    carver: Optional[str] = None
+    last_quality_check_at: Optional[datetime] = None
+    generated_at: Optional[datetime] = None
+    db_match: Optional[bool] = None
+    message: str
 
 
 class BatchUpdateItem(BaseModel):
