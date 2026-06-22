@@ -8,8 +8,8 @@ from decimal import Decimal
 from typing import Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from config import settings
@@ -155,13 +155,43 @@ def batch_update_status(
     updated = 0
     skipped = 0
 
+    try:
+        db.execute(text("SET LOCAL lock_timeout = '3s'"))
+    except Exception:
+        pass
+
+    deduped: dict[int, BatchUpdateItem] = {}
     for item in body.items:
-        stone = db.get(Stone, item.stone_id)
+        deduped[item.stone_id] = item
+    ordered_ids = sorted(deduped.keys())
+
+    stones_map: dict[int, Stone] = {}
+    if ordered_ids:
+        try:
+            rows = db.scalars(
+                select(Stone)
+                .where(Stone.id.in_(ordered_ids))
+                .order_by(Stone.id.asc())
+                .with_for_update(skip_locked=False)
+            ).all()
+            stones_map = {s.id: s for s in rows}
+        except OperationalError as exc:
+            db.rollback()
+            msg = str(exc).lower()
+            if "lock" in msg or "timeout" in msg:
+                raise HTTPException(
+                    status_code=409,
+                    detail="部分玉石数据被其他操作锁定,请稍后重试(已自动回滚)",
+                )
+            raise HTTPException(status_code=500, detail="批量更新失败,已回滚")
+
+    for orig in body.items:
+        stone = stones_map.get(orig.stone_id)
         if stone is None:
             results.append(
                 BatchUpdateResultItem(
-                    stone_id=item.stone_id,
-                    new_status=item.new_status,
+                    stone_id=orig.stone_id,
+                    new_status=orig.new_status,
                     changed=False,
                     message="玉石不存在,已跳过",
                 )
@@ -170,13 +200,13 @@ def batch_update_status(
             continue
 
         old_status = stone.status
-        if old_status == item.new_status:
+        if old_status == orig.new_status:
             results.append(
                 BatchUpdateResultItem(
                     stone_id=stone.id,
                     code=stone.code,
                     old_status=old_status,
-                    new_status=item.new_status,
+                    new_status=orig.new_status,
                     changed=False,
                     message="状态未变化,已跳过",
                 )
@@ -184,13 +214,13 @@ def batch_update_status(
             skipped += 1
             continue
 
-        stone.status = item.new_status
+        stone.status = orig.new_status
         db.add(
             StoneHistory(
                 stone_id=stone.id,
                 old_status=old_status,
-                new_status=item.new_status,
-                note=item.note,
+                new_status=orig.new_status,
+                note=orig.note,
             )
         )
         results.append(
@@ -198,7 +228,7 @@ def batch_update_status(
                 stone_id=stone.id,
                 code=stone.code,
                 old_status=old_status,
-                new_status=item.new_status,
+                new_status=orig.new_status,
                 changed=True,
                 message="状态已更新并写入 stone_history 日志",
             )
@@ -207,6 +237,20 @@ def batch_update_status(
 
     try:
         db.commit()
+    except OperationalError as exc:
+        db.rollback()
+        msg = str(exc).lower()
+        if "deadlock" in msg:
+            raise HTTPException(
+                status_code=409,
+                detail="检测到死锁,本次批量已全部回滚,请稍后重试",
+            )
+        if "lock" in msg or "timeout" in msg:
+            raise HTTPException(
+                status_code=409,
+                detail="等待锁超时,本次批量已全部回滚,请稍后重试",
+            )
+        raise HTTPException(status_code=500, detail="批量更新失败,已整体回滚")
     except Exception:
         db.rollback()
         raise HTTPException(status_code=500, detail="批量更新失败,已整体回滚")
